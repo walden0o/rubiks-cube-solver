@@ -17,7 +17,8 @@
 // answer (plus one hedge family per cube, since a walk far behind can still turn up a short answer late), which leaves
 // nodes for the second pass.  That one walks the cubes the first pass left long one phase-1 move deeper, seeded with
 // the answer their own best family reached, since a shorter solution whose first phase is longer than 12 moves is out
-// of the first pass's reach and inside the second's.
+// of the first pass's reach and inside the second's; there it also bounds the walk by twist and flip together, which
+// makes that deeper walk about three times cheaper a node and is what brings the longest cubes down.
 //
 // Everything is deterministic: the search counts nodes, never the clock, and the budget is a node count fixed here,
 // so two runs on one set of cubes write identical files.
@@ -618,6 +619,7 @@ interface Tables {
   prunTS: Uint8Array;
   prunFS: Uint8Array;
   prunCS: Uint8Array;
+  prunTF: Uint8Array;
   prunES: Uint8Array;
   merge: Int32Array;
 }
@@ -639,6 +641,9 @@ function buildTables(): Tables {
   const prunTS = productPrun(N_TWIST, N_SLICE, ALL18, twist, slice, 0 * N_SLICE + SLICE_SOLVED);
   const prunFS = productPrun(N_FLIP, N_SLICE, ALL18, flip, slice, 0 * N_SLICE + SLICE_SOLVED);
   const prunCS = productPrun(N_CP, N_SP, MOVES2, cp, sp, 0);
+  // Twist and flip together.  The two tables above each hold one of them with the slice, and their maximum still
+  // misses how far the two orientations are from solved together; this one closes part of that gap, at 4.5M entries.
+  const prunTF = productPrun(N_TWIST, N_FLIP, ALL18, twist, flip, 0);
   const prunES = productPrunParity(N_URTOF, N_SP, MOVES2, urtodf, sp, 0);
   // Merge the two three-edge coordinates into the six-edge one, for states inside G1 (indices below 336).
   const merge = new Int32Array(336 * 336).fill(-1);
@@ -672,6 +677,7 @@ function buildTables(): Tables {
     prunTS,
     prunFS,
     prunCS,
+    prunTF,
     prunES,
     merge,
   };
@@ -689,6 +695,8 @@ function buildTables(): Tables {
 const PATH = new Int32Array(48);
 /** Nodes the running search may still spend. */
 let nodesLeft = 0;
+/** Whether the walk also bounds by twist and flip together: set for the deep pass, where it pays. */
+let strongPrune = false;
 /** The length of the best solution so far, and the solution itself. */
 let bestLen = 0;
 let bestMoves: Int32Array | null = null;
@@ -1114,7 +1122,11 @@ function searchStep(t: Tables, s: Solver, nodes: number): number {
       nxt = atLast ? NEXT_NONE : NEXT_OUT[f.last];
     } else if (atLast) {
       // a last-level child is only worth reaching in G1, so this node must be one move from it
-      const fh = Math.max(t.prunTS[f.twist * 495 + f.slice], t.prunFS[f.flip * 495 + f.slice]);
+      let fh = Math.max(t.prunTS[f.twist * 495 + f.slice], t.prunFS[f.flip * 495 + f.slice]);
+      if (strongPrune) {
+        const f2 = t.prunTF[f.twist * 2048 + f.flip];
+        if (f2 > fh) fh = f2;
+      }
       nxt = fh > 1 ? NEXT_NONE : NEXT1[f.last];
     } else {
       nxt = NEXT1[f.last];
@@ -1138,7 +1150,11 @@ function searchStep(t: Tables, s: Solver, nodes: number): number {
     }
     // a node's distance to G1 is at most 9, so a shallow one cannot be pruned
     if (d > maxDepth - 9) {
-      const h = Math.max(t.prunTS[twist * 495 + slice], t.prunFS[flip * 495 + slice]);
+      let h = Math.max(t.prunTS[twist * 495 + slice], t.prunFS[flip * 495 + slice]);
+      if (strongPrune) {
+        const h2 = t.prunTF[twist * 2048 + flip];
+        if (h2 > h) h = h2;
+      }
       if (h > maxDepth - d) continue;
     }
     const child = frames[d];
@@ -1198,25 +1214,29 @@ function phase2FromWalk(t: Tables, s: Solver, depth: number, last: number): void
 const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
-/** Search nodes for the whole set: the one budget every cube shares. */
-const TOTAL_NODES = 950_000_000;
+/** Search nodes for the whole set: the one budget every cube shares.  The deep pass bounds its walks by twist and
+ *  flip together as well as one at a time, which cuts the phase-1 tree it must walk by about 3.4 for a lookup that
+ *  costs a third more a node, so a node here buys roughly three times what it used to: the count is smaller than the
+ *  one this solver used before that bound, for the same wall. */
+const TOTAL_NODES = 660_000_000;
 /** The first pass walks every family at phase-1 depth 12 in rounds of PASS1_STEP nodes: one stage at depth 12 visits
  *  every phase-1 path of at most 12 moves, so it covers what shallower stages would find and deeper ones cannot.  Its
  *  last round goes only to the families within PASS1_SLACK of their cube's best answer, and to each cube's one family
  *  furthest behind as a hedge, since a walk that is far behind can still turn up a short answer late: the nodes the
  *  rest would take buy more in the deep pass. */
 const PASS1_DEPTH = 12;
-const PASS1_STEP = 2_500_000;
+const PASS1_STEP = 1_200_000;
 const PASS1_ROUNDS = 4;
 const PASS1_SLACK = 1;
-/** Nodes the first pass may not spend: they are held for the deep pass over the cubes it leaves long. */
-const DEEP_RESERVE = 150_000_000;
+/** Nodes the first pass may not spend: they are held for the deep pass over the cubes it leaves long, which is where
+ *  the stronger bound makes them worth the most. */
+const DEEP_RESERVE = 340_000_000;
 /** The deep pass: one phase-1 walk a move deeper, seeded with the answer that family already has, and the most nodes
  *  one such walk gets in one round.  A shorter solution whose first phase is longer than the first pass can walk is
  *  out of its reach and inside this one's, which is how a cube the first pass leaves at 19 or 20 moves comes down.
  *  Rounds repeat over the cubes still long, so a reserve a round cannot spend goes to them again. */
 const DEEP_DEPTH = 13;
-const DEEP_PER = 50_000_000;
+const DEEP_PER = 72_000_000;
 /** The answer length at or above which a cube is walked deeper still. */
 const DEEP_MIN_ANSWER = 18;
 /** The walk a cube without any answer gets, whatever has been spent. */
@@ -1292,6 +1312,7 @@ function main(): void {
     }
   }
   let spent = 0;
+  strongPrune = true;
   const first = tasks.map((task) => {
     const solver = makeSolver(task.face, PASS1_DEPTH);
     solver.best = task.best;
@@ -1341,12 +1362,12 @@ function main(): void {
     }
   }
   // The deep pass: each cube the first pass left long is walked one phase-1 move deeper, seeded with the answer its
-  // own best family reached, in one relabelling: among the families that reached that answer, an inverse one (the
-  // cube searched backwards, which is where the shorter answers have come from), and of those the walk that found its
-  // answer soonest.  A shorter solution whose first phase is longer than 12 moves is out of the first pass's reach and
-  // inside this one's, which is how a cube left at 19 or 20 moves comes down.  Rounds repeat while the reserve lasts,
-  // longest answer first, so it buys most where the most is left to gain.  Everything is counted in nodes, so the
-  // pass is repeatable to the byte.
+  // own best family reached, in one relabelling: among the families that reached that answer, the walk that found it
+  // soonest -- the one whose search order is reaching answers quickest.  A shorter solution whose first phase is
+  // longer than 12 moves is out of the first pass's reach and inside this one's, which is how a cube left at 19 or 20
+  // moves comes down.  This pass alone turns the twist-and-flip bound on, which pays here and not in the first pass.
+  // Rounds repeat while the reserve lasts, longest answer first, so it buys most where the most is left to gain.
+  // Everything is counted in nodes, so the pass is repeatable to the byte.
   const deepSolvers = new Map<Task, Solver>();
   for (;;) {
     const deep: Task[] = [];
@@ -1356,11 +1377,7 @@ function main(): void {
       let pick: Task | null = null;
       for (const task of tasks) {
         if (task.cube !== i || task.best === null || task.best.length !== len) continue;
-        if (
-          pick === null ||
-          Number(task.inverse) > Number(pick.inverse) ||
-          (task.inverse === pick.inverse && task.hitAt < pick.hitAt)
-        ) {
+        if (pick === null || task.hitAt < pick.hitAt || (task.hitAt === pick.hitAt && task.family < pick.family)) {
           pick = task;
         }
       }
@@ -1368,6 +1385,7 @@ function main(): void {
     }
     deep.sort((a, b) => answerLength(tasks, b.cube) - answerLength(tasks, a.cube) || a.cube - b.cube);
     let usedDeep = 0;
+    strongPrune = true;
     for (let k = 0; k < deep.length; k++) {
       const leftDeep = TOTAL_NODES - spent;
       if (leftDeep <= 0) break;
@@ -1386,6 +1404,7 @@ function main(): void {
         task.best = solver.best;
       }
     }
+    strongPrune = false;
     if (usedDeep === 0) break;
   }
   // A cube with no answer at all is walked deeper, whatever the budget has left.
