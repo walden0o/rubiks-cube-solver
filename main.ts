@@ -6,11 +6,11 @@
 // walk reaches, phase 2 finishes inside G1, guided by two more pattern databases over (corner permutation, slice
 // permutation) and (six UD edges, slice permutation, orientation parity); the shortest total seen is kept.
 //
-// Phase 1 walks one more move at a time (a stage each), starting shallow and growing deeper, so the shortest
-// solutions found early steer what the deeper walks spend their nodes on.  Each cube is searched in six families: the
-// cube and its inverse, each under the three rotations that make a different four-edge slice the phase-1 target.
-// Those six give six different sets of two-phase solutions of the same cube, all in the same number of moves, and the
-// shortest over the six is answered.
+// Each cube is searched in eight families: the cube and its inverse, each under four rotations of the cube's 24
+// (a rotation only renames faces, so it costs no moves, and each one is a different relabelling of the same cube and
+// so a different run of the search, some of which reach a shorter answer sooner).  The version before this one used
+// three rotations, two of which kept the same phase-1 target slice; these four are picked to spread over the three
+// slices the group offers and over both directions.  The shortest answer any family finds is the one written.
 //
 // Everything is deterministic: the search counts nodes, never the clock, and the budget is a node count fixed here,
 // so two runs on one set of cubes write identical files.
@@ -903,26 +903,97 @@ const POS_TO_FACELET: Map<number, number> = (() => {
   return m;
 })();
 
-/** The three rotations that carry a face axis onto the cube's own up/down axis: the identity, and one for each of
- *  the other two axes.  Each picks a different four-edge slice, so each gives a different G1 and a different set of
- *  two-phase solutions -- at no cost in moves, since a rotation only renames faces. */
-const FAMILY_ROTATIONS: number[][][] = [
-  [
-    [1, 0, 0],
-    [0, 1, 0],
-    [0, 0, 1],
-  ],
-  [
-    [0, 0, 1],
-    [0, 1, 0],
-    [-1, 0, 0],
-  ],
-  [
-    [1, 0, 0],
-    [0, 0, -1],
-    [0, 1, 0],
-  ],
+/** The identity, and the two rotations the solver first used: the turn about the up axis and the turn about the
+ *  right axis. */
+const IDENTITY_ROT: number[][] = [
+  [1, 0, 0],
+  [0, 1, 0],
+  [0, 0, 1],
 ];
+/** The turn about the up axis: it keeps the phase-1 target slice and only renames its four edges. */
+const UP_ROT: number[][] = [
+  [0, 0, 1],
+  [0, 1, 0],
+  [-1, 0, 0],
+];
+/** The turn about the right axis: it carries the up/down axis onto the front/back one. */
+const RIGHT_ROT: number[][] = [
+  [1, 0, 0],
+  [0, 0, -1],
+  [0, 1, 0],
+];
+
+/** Every rotation of the cube, as a signed permutation of its axes: all 24 of the rotation group, in a fixed order.
+ *  The order is what the family choices below index, so it must not change: the solver's original three first, then
+ *  the rest of each slice class in turn, one from each class at a time.  A rotation that carries the up/down axis onto
+ *  itself keeps the phase-1 target slice; one that carries it onto another axis makes a different four-edge slice the
+ *  target, and so a different G1 and a different set of two-phase solutions.  A rotation only renames faces, so it
+ *  costs no moves: a solution of the rotated cube maps back to one of the same length. */
+const ALL_ROTATIONS: number[][][] = (() => {
+  const det = (m: number[][]): number =>
+    m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) -
+    m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) +
+    m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+  const eq = (a: number[][], b: number[][]): boolean =>
+    a[0][0] === b[0][0] && a[0][1] === b[0][1] && a[0][2] === b[0][2] &&
+    a[1][0] === b[1][0] && a[1][1] === b[1][1] && a[1][2] === b[1][2] &&
+    a[2][0] === b[2][0] && a[2][1] === b[2][1] && a[2][2] === b[2][2];
+  const all: number[][][] = [];
+  for (const p of [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]]) {
+    for (let s = 0; s < 8; s++) {
+      const sg = [s & 1 ? -1 : 1, s & 2 ? -1 : 1, s & 4 ? -1 : 1];
+      const m = [
+        [0, 0, 0],
+        [0, 0, 0],
+        [0, 0, 0],
+      ];
+      for (let i = 0; i < 3; i++) m[i][p[i]] = sg[i];
+      if (det(m) === 1) all.push(m);
+    }
+  }
+  // The class of a rotation: which pair of opposite faces the up/down axis is carried onto, i.e. which of the three
+  // slices becomes the phase-1 target.
+  const cls = (m: number[][]): number => {
+    for (let f = 0; f < 6; f++) {
+      const n = FACE_NORMAL[f];
+      const qx = m[0][0] * n[0] + m[0][1] * n[1] + m[0][2] * n[2];
+      const qy = m[1][0] * n[0] + m[1][1] * n[1] + m[1][2] * n[2];
+      const qz = m[2][0] * n[0] + m[2][1] * n[1] + m[2][2] * n[2];
+      if (qx === 0 && qy === 1 && qz === 0) {
+        // 0: the up/down axis stays up/down (the slice kept); 1: it becomes left/right; 2: front/back.
+        return f === 0 || f === 3 ? 0 : f === 4 || f === 1 ? 1 : 2;
+      }
+    }
+    throw new Error('rotation named no class');
+  };
+  const classes: number[][][][] = [[], [], []];
+  for (const m of all) classes[cls(m)].push(m);
+  const hoist = (arr: number[][][], first: number[][]): void => {
+    const i = arr.findIndex((m) => eq(m, first));
+    if (i > 0) arr.unshift(arr.splice(i, 1)[0]);
+  };
+  hoist(classes[0], IDENTITY_ROT);
+  hoist(classes[0], UP_ROT);
+  hoist(classes[2], RIGHT_ROT);
+  // The solver's original three first, then the rest of each slice class in turn, one from each class at a time, so
+  // the list stays spread over the classes.
+  const out: number[][][] = [IDENTITY_ROT, UP_ROT, RIGHT_ROT];
+  const rest = classes.map((arr) => arr.filter((m) => !out.some((o) => eq(o, m))));
+  for (let k = 0; k < 8; k++) {
+    for (const c of [1, 0, 2]) if (rest[c][k] !== undefined) out.push(rest[c][k]);
+  }
+  return out;
+})();
+
+/** Which of the 24 rotations each cube is searched under, each with the cube and its inverse.  The whole group is 48
+ *  families, far more than one node budget can walk deeply, and a deep walk of a few is worth more than a shallow walk
+ *  of many: with this budget, 4, 6, 9 and 24 rotations all measured no better than a tie or a loss against the six
+ *  families the solver started with, while four rotations whose families each reach the shortest answer they can
+ *  reach at all under a fixed per-family budget measured shorter on nearly every cube.  These four spread over the
+ *  three slice classes above and over both directions.  The family list is the whole search space of the solver: what
+ *  it does not name it does not try. */
+const ROTATION_CHOICES: number[] = [6, 14, 15, 19];
+const FAMILY_ROTATIONS: number[][][] = ROTATION_CHOICES.map((r) => ALL_ROTATIONS[r]);
 
 const applyRot = (rot: number[][], p: number[]): number[] => [
   rot[0][0] * p[0] + rot[0][1] * p[1] + rot[0][2] * p[2],
@@ -979,8 +1050,8 @@ const ROT_MOVE_BACK: number[][] = ROT_FACE.map((fm) => {
   return out;
 });
 
-/** How many families one cube is searched in: the three slice axes, each with the cube and its inverse. */
-const FAMILIES = 6;
+/** How many families one cube is searched in: each chosen rotation with the cube and with its inverse. */
+const FAMILIES = FAMILY_ROTATIONS.length * 2;
 
 function makeSolver(cube: Cube, maxDepth: number): Solver {
   const frames: Frame[] = [];
@@ -1110,10 +1181,9 @@ function phase2FromWalk(t: Tables, s: Solver, depth: number, last: number): void
 // -------------------------------------------------------------------------------------------------------------
 // The program: read each instance's cube, solve it, write its solution.
 //
-// Each cube is searched in six families: the cube and its inverse, each under the three rotations that make a
-// different four-edge slice the phase-1 target.  Each family yields a different set of two-phase solutions of the
-// same cube in the same number of moves, so the shortest over the six is answered.  A stage walks every phase-1
-// path of each family up to a depth, and later stages walk deeper; the rounds inside a stage feed the cubes whose
+// Each cube is searched in eight families: the cube and its inverse, each under four of the cube's 24 rotations, so
+// eight different relabellings of the same cube are walked and the shortest answer any of them finds is written.  A
+// stage walks every phase-1 path of each family up to a depth; the rounds inside a stage feed the cubes whose
 // answers are longest first, so a budget that cannot cover the whole set buys the most where the most is left to
 // gain.  Everything is counted in nodes: no clock is read, so a run is repeatable to the byte.
 
@@ -1122,12 +1192,10 @@ const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
 /** Search nodes for the whole set: the one budget every cube shares. */
 const TOTAL_NODES = 800_000_000;
-/** A stage's phase-1 depth, and the most nodes one round of it gives one family. */
-const STAGES: [number, number][] = [
-  [10, 1_500_000],
-  [11, 4_000_000],
-  [12, 6_000_000],
-];
+/** A stage's phase-1 depth, and the most nodes one round of it gives one family.  One stage at depth 12 visits every
+ *  phase-1 path of at most 12 moves, so it covers what shallower stages would find and deeper ones cannot; with eight
+ *  families it is where the whole budget is best spent (shallower stages first cost the deepest walk too much). */
+const STAGES: [number, number][] = [[12, 6_000_000]];
 /** The walk a cube without any answer gets, whatever has been spent. */
 const RESCUE_DEPTH = 14;
 const RESCUE_NODES = 120_000_000;
