@@ -3,13 +3,17 @@
 // A cube is held in cubie form (corner permutation/orientation, edge permutation/orientation).  Phase 1 walks it into
 // the subgroup G1 = <U, D, R2, L2, F2, B2> (corner and edge orientation solved, the four slice edges in the slice),
 // guided by two pattern databases over (twist, slice positions) and (flip, slice positions).  From every G1 state the
-// search reaches, phase 2 finishes inside G1, guided by two more pattern databases over (corner permutation, slice
-// permutation) and (six UD edges, slice permutation, orientation parity).  Total length is the target: targets are
-// tried in decreasing order, each with a fixed allowance of search nodes, and the shortest solution any target search
-// finds is answered.
+// walk reaches, phase 2 finishes inside G1, guided by two more pattern databases over (corner permutation, slice
+// permutation) and (six UD edges, slice permutation, orientation parity); the shortest total seen is kept.
 //
-// Everything is deterministic: the search counts nodes, never the clock, and each cube's node allowance is fixed, so
-// two runs on one set of cubes write identical files.
+// Phase 1 walks one more move at a time (a stage each), starting shallow and growing deeper, so the shortest
+// solutions found early steer what the deeper walks spend their nodes on.  Each cube is searched in six families: the
+// cube and its inverse, each under the three rotations that make a different four-edge slice the phase-1 target.
+// Those six give six different sets of two-phase solutions of the same cube, all in the same number of moves, and the
+// shortest over the six is answered.
+//
+// Everything is deterministic: the search counts nodes, never the clock, and the budget is a node count fixed here,
+// so two runs on one set of cubes write identical files.
 
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -588,13 +592,11 @@ function sliceSolvedIndex(): number {
   for (let i = 0; i < 12; i++) SC.ep[i] = i;
   return getSlice();
 }
-function part3SolvedIndex(start: number): number {
-  for (let i = 0; i < 12; i++) SC.ep[i] = i;
-  return getPart3(start);
-}
-
 /** All 18 moves, for the phase 1 tables. */
 const ALL18 = Array.from({ length: 18 }, (_, i) => i);
+
+/** The slice-position coordinate of the solved cube: the four slice edges in positions 8..11. */
+const SLICE_SOLVED = sliceSolvedIndex();
 
 interface Tables {
   twist: Uint16Array;
@@ -627,12 +629,10 @@ function buildTables(): Tables {
   const sp = genMoveTable(N_SP, getSp, setSp);
   // the solved state's index in each coordinate
   const SLICE_SOLVED = sliceSolvedIndex();
-  const PART3_SOLVED = part3SolvedIndex(3);
   const prunTS = productPrun(N_TWIST, N_SLICE, ALL18, twist, slice, 0 * N_SLICE + SLICE_SOLVED);
   const prunFS = productPrun(N_FLIP, N_SLICE, ALL18, flip, slice, 0 * N_SLICE + SLICE_SOLVED);
   const prunCS = productPrun(N_CP, N_SP, MOVES2, cp, sp, 0);
   const prunES = productPrunParity(N_URTOF, N_SP, MOVES2, urtodf, sp, 0);
-  void PART3_SOLVED;
   // Merge the two three-edge coordinates into the six-edge one, for states inside G1 (indices below 336).
   const merge = new Int32Array(336 * 336).fill(-1);
   const e1 = new Int8Array(12);
@@ -675,11 +675,8 @@ function buildTables(): Tables {
 // The search.  Phase 1 walks the cube towards G1 = <U, D, R2, L2, F2, B2>; its pattern databases prune a walk whose
 // distance to G1 still exceeds the moves it has left.  Every G1 state the walk reaches gets a phase 2 that finishes
 // inside G1, and the shortest total seen is kept.  A walk that stands in G1 never takes a G1 move: phase 2 there
-// already tries them, so such a branch would only repeat work.
-//
-// A cube is searched in two families: itself, and its inverse.  A solution of the inverse, read backwards with each
-// move inverted, solves the cube, and the two families' two-phase solutions are different sets; the shorter of the
-// two is answered.  Search is counted in nodes, so it stops at the same place every run.
+// already tries them, so such a branch would only repeat work, and at the last level only a move that lands in G1 is
+// walked at all.  Search is counted in nodes, so it stops at the same place every run.
 
 /** The walk: PATH[i] is the move from depth i to depth i + 1. */
 const PATH = new Int32Array(48);
@@ -704,6 +701,9 @@ function nextLeaving(last: number): Int32Array {
   }
   return Int32Array.from(list);
 }
+/** The empty move list, for a node whose children cannot add anything. */
+const NEXT_NONE = new Int32Array(0);
+
 /** Moves a G1 state walks out with, for each face the walk last turned. */
 const NEXT_OUT: Int32Array[] = (() => {
   const out: Int32Array[] = [];
@@ -759,7 +759,9 @@ function phase2(
   return false;
 }
 
-/** One node of the phase-1 walk, kept so the walk can stop at a node allowance and go on from there. */
+/** One node of the phase-1 walk, kept so the walk can stop at a node allowance and go on from there.  Only the
+ *  coordinates that prune the walk are carried: the phase-2 coordinates are replayed from the cube and PATH when a
+ *  walk lands in G1, which is rare, so the walk itself is four table lookups a node cheaper. */
 interface Frame {
   depth: number;
   /** The next move of this frame's own move list to try. */
@@ -773,6 +775,10 @@ interface Frame {
   twist: number;
   flip: number;
   slice: number;
+}
+
+/** The cube's own phase-2 coordinates, replayed along PATH when the walk lands in G1. */
+interface StartCoords {
   cp: number;
   frbr: number;
   urul: number;
@@ -787,46 +793,39 @@ interface Solver {
   started: boolean;
   /** How deep a phase 1 this solver walks. */
   maxDepth: number;
+  /** The cube's phase-1 coordinates at the root. */
   start: Frame;
+  /** The cube's phase-2 coordinates at the root. */
+  phase2Start: StartCoords;
   best: Int32Array | null;
 }
 
 function makeFrame(): Frame {
-  return {
-    depth: 0,
-    idx: 0,
-    move: -1,
-    last: 6,
-    inG1: false,
-    twist: 0,
-    flip: 0,
-    slice: 0,
-    cp: 0,
-    frbr: 0,
-    urul: 0,
-    ubdf: 0,
-    par: 0,
-  };
+  return { depth: 0, idx: 0, move: -1, last: 6, inG1: false, twist: 0, flip: 0, slice: 0 };
 }
 
-/** The cube's coordinates, and its inverse's, for the two search families. */
-function coordsOf(cube: Cube): Frame {
+/** The cube's phase-1 coordinates. */
+function walkCoordsOf(cube: Cube): Frame {
+  SC.cp.set(cube.cp);
+  SC.co.set(cube.co);
+  SC.ep.set(cube.ep);
+  SC.eo.set(cube.eo);
+  const f = makeFrame();
+  f.twist = getTwist();
+  f.flip = getFlip();
+  f.slice = getSlice();
+  return f;
+}
+
+/** The cube's phase-2 coordinates. */
+function phase2CoordsOf(cube: Cube): StartCoords {
   SC.cp.set(cube.cp);
   SC.co.set(cube.co);
   SC.ep.set(cube.ep);
   SC.eo.set(cube.eo);
   let par = 0;
   for (let i = 7; i >= 1; i--) for (let j = i - 1; j >= 0; j--) if (cube.cp[j] > cube.cp[i]) par ^= 1;
-  const f = makeFrame();
-  f.twist = getTwist();
-  f.flip = getFlip();
-  f.slice = getSlice();
-  f.cp = getCp();
-  f.frbr = getFrbr();
-  f.urul = getPart3(0);
-  f.ubdf = getPart3(3);
-  f.par = par;
-  return f;
+  return { cp: getCp(), frbr: getFrbr(), urul: getPart3(0), ubdf: getPart3(3), par };
 }
 
 /** The cube whose solution, read backwards with every move inverted, solves this one. */
@@ -846,6 +845,143 @@ function inverseCube(c: Cube): Cube {
   return new Cube(cp, co, ep, eo);
 }
 
+/** The facelets as points in space: the axis a facelet lies on has magnitude 2, the other two coordinate its place
+ *  on the face.  The solving convention is Kociemba's: U up, F front, R right. */
+const FACE_NORMAL: number[][] = [
+  [0, 1, 0],
+  [1, 0, 0],
+  [0, 0, 1],
+  [0, -1, 0],
+  [-1, 0, 0],
+  [0, 0, -1],
+];
+
+const FACELET_POS: number[][] = (() => {
+  const out: number[][] = [];
+  for (let face = 0; face < 6; face++) {
+    for (let r = 0; r < 3; r++) {
+      for (let c = 0; c < 3; c++) {
+        let x = 0;
+        let y = 0;
+        let z = 0;
+        if (face === 0) {
+          x = c - 1;
+          y = 2;
+          z = r - 1;
+        } else if (face === 1) {
+          x = 2;
+          y = 1 - r;
+          z = 1 - c;
+        } else if (face === 2) {
+          x = c - 1;
+          y = 1 - r;
+          z = 2;
+        } else if (face === 3) {
+          x = c - 1;
+          y = -2;
+          z = 1 - r;
+        } else if (face === 4) {
+          x = -2;
+          y = 1 - r;
+          z = c - 1;
+        } else {
+          x = 1 - c;
+          y = 1 - r;
+          z = -2;
+        }
+        out.push([x, y, z]);
+      }
+    }
+  }
+  return out;
+})();
+
+const posKey = (p: number[]): number => (p[0] + 2) * 25 + (p[1] + 2) * 5 + (p[2] + 2);
+const POS_TO_FACELET: Map<number, number> = (() => {
+  const m = new Map<number, number>();
+  for (let i = 0; i < 54; i++) m.set(posKey(FACELET_POS[i]), i);
+  return m;
+})();
+
+/** The three rotations that carry a face axis onto the cube's own up/down axis: the identity, and one for each of
+ *  the other two axes.  Each picks a different four-edge slice, so each gives a different G1 and a different set of
+ *  two-phase solutions -- at no cost in moves, since a rotation only renames faces. */
+const FAMILY_ROTATIONS: number[][][] = [
+  [
+    [1, 0, 0],
+    [0, 1, 0],
+    [0, 0, 1],
+  ],
+  [
+    [0, 0, 1],
+    [0, 1, 0],
+    [-1, 0, 0],
+  ],
+  [
+    [1, 0, 0],
+    [0, 0, -1],
+    [0, 1, 0],
+  ],
+];
+
+const applyRot = (rot: number[][], p: number[]): number[] => [
+  rot[0][0] * p[0] + rot[0][1] * p[1] + rot[0][2] * p[2],
+  rot[1][0] * p[0] + rot[1][1] * p[1] + rot[1][2] * p[2],
+  rot[2][0] * p[0] + rot[2][1] * p[1] + rot[2][2] * p[2],
+];
+
+/** Where each facelet goes under a rotation. */
+const ROT_FACELET: number[][] = FAMILY_ROTATIONS.map((rot) => {
+  const perm: number[] = [];
+  for (let i = 0; i < 54; i++) perm.push(POS_TO_FACELET.get(posKey(applyRot(rot, FACELET_POS[i]))) as number);
+  return perm;
+});
+
+/** Where each face goes under a rotation, and the moves that turns a face's moves into. */
+const ROT_FACE: number[][] = FAMILY_ROTATIONS.map((rot) =>
+  FACE_NORMAL.map((n) => {
+    const q = applyRot(rot, n);
+    return FACE_NORMAL.findIndex((m) => m[0] === q[0] && m[1] === q[1] && m[2] === q[2]);
+  }),
+);
+
+/** The facelets of a cube (Kociemba's order). */
+function toFacelets(c: Cube): string {
+  const out = new Array<string>(54);
+  for (let i = 0; i < 6; i++) out[9 * i + 4] = FACES[i];
+  for (let i = 0; i < 8; i++) {
+    for (let n = 0; n < 3; n++) out[CORNER_FACELET[i][(n + c.co[i]) % 3]] = CORNER_COLOR[c.cp[i]][n];
+  }
+  for (let i = 0; i < 12; i++) {
+    for (let n = 0; n < 2; n++) out[EDGE_FACELET[i][(n + c.eo[i]) % 2]] = EDGE_COLOR[c.ep[i]][n];
+  }
+  return out.join('');
+}
+
+/** The cube turned by a rotation: facelets move with the cube, and the face names follow the faces. */
+function rotatedCube(c: Cube, family: number): Cube {
+  const f = toFacelets(c);
+  const perm = ROT_FACELET[family];
+  const fm = ROT_FACE[family];
+  const chars = new Array<string>(54);
+  for (let i = 0; i < 54; i++) chars[perm[i]] = FACES[fm[FACES.indexOf(f[i])]];
+  const out = cubeFromFacelets(chars.join(''));
+  if (out === null) throw new Error('rotation named no cube');
+  return out;
+}
+
+/** The moves that carry a solution of the rotated cube back to a solution of this one. */
+const ROT_MOVE_BACK: number[][] = ROT_FACE.map((fm) => {
+  const inv: number[] = [];
+  for (let f = 0; f < 6; f++) inv[fm[f]] = f;
+  const out: number[] = [];
+  for (let m = 0; m < 18; m++) out.push(inv[FACE_OF[m]] * 3 + (m % 3));
+  return out;
+});
+
+/** How many families one cube is searched in: the three slice axes, each with the cube and its inverse. */
+const FAMILIES = 6;
+
 function makeSolver(cube: Cube, maxDepth: number): Solver {
   const frames: Frame[] = [];
   for (let i = 0; i <= maxDepth; i++) frames.push(makeFrame());
@@ -854,7 +990,8 @@ function makeSolver(cube: Cube, maxDepth: number): Solver {
     top: -1,
     started: false,
     maxDepth,
-    start: coordsOf(cube),
+    start: walkCoordsOf(cube),
+    phase2Start: phase2CoordsOf(cube),
     best: null,
   };
 }
@@ -868,10 +1005,10 @@ function searchStep(t: Tables, s: Solver, nodes: number): number {
   bestLen = s.best === null ? START_BEST : s.best.length;
   const frames = s.frames;
   const maxDepth = s.maxDepth;
-  const start = s.start;
   if (!s.started) {
     s.started = true;
     const f = frames[0];
+    const start = s.start;
     f.depth = 0;
     f.idx = 0;
     f.move = -1;
@@ -879,37 +1016,53 @@ function searchStep(t: Tables, s: Solver, nodes: number): number {
     f.twist = start.twist;
     f.flip = start.flip;
     f.slice = start.slice;
-    f.cp = start.cp;
-    f.frbr = start.frbr;
-    f.urul = start.urul;
-    f.ubdf = start.ubdf;
-    f.par = start.par;
-    f.inG1 =
-      t.prunTS[f.twist * 495 + f.slice] === 0 && t.prunFS[f.flip * 495 + f.slice] === 0;
+    f.inG1 = f.twist === 0 && f.flip === 0 && f.slice === SLICE_SOLVED;
     s.top = 0;
     if (nodesLeft > 0) {
       nodesLeft--;
-      attemptPhase2(t, f);
+      if (f.inG1) phase2FromWalk(t, s, 0, 6);
     }
   } else {
     for (let d = 1; d <= s.top; d++) PATH[d - 1] = frames[d].move;
   }
   while (s.top >= 0 && nodesLeft > 0) {
     const f = frames[s.top];
-    const nxt = f.inG1 ? NEXT_OUT[f.last] : NEXT1[f.last];
+    const depth = f.depth;
+    const atLast = depth + 1 === maxDepth;
+    let nxt: Int32Array;
+    if (f.inG1) {
+      // phase 2 here already tries G1 moves; only a move that leaves G1 can add anything, and at the last level
+      // nothing can.
+      nxt = atLast ? NEXT_NONE : NEXT_OUT[f.last];
+    } else if (atLast) {
+      // a last-level child is only worth reaching in G1, so this node must be one move from it
+      const fh = Math.max(t.prunTS[f.twist * 495 + f.slice], t.prunFS[f.flip * 495 + f.slice]);
+      nxt = fh > 1 ? NEXT_NONE : NEXT1[f.last];
+    } else {
+      nxt = NEXT1[f.last];
+    }
     if (f.idx >= nxt.length) {
       s.top--;
       continue;
     }
     const m = nxt[f.idx++];
-    PATH[f.depth] = m;
-    const d = f.depth + 1;
+    PATH[depth] = m;
+    const d = depth + 1;
     nodesLeft--;
     const twist = t.twist[f.twist * 18 + m];
     const flip = t.flip[f.flip * 18 + m];
     const slice = t.slice[f.slice * 18 + m];
-    const h = Math.max(t.prunTS[twist * 495 + slice], t.prunFS[flip * 495 + slice]);
-    if (h > maxDepth - d) continue;
+    const inG1 = twist === 0 && flip === 0 && slice === SLICE_SOLVED;
+    if (atLast) {
+      // the last level is reached only in G1
+      if (inG1) phase2FromWalk(t, s, d, FACE_OF[m]);
+      continue;
+    }
+    // a node's distance to G1 is at most 9, so a shallow one cannot be pruned
+    if (d > maxDepth - 9) {
+      const h = Math.max(t.prunTS[twist * 495 + slice], t.prunFS[flip * 495 + slice]);
+      if (h > maxDepth - d) continue;
+    }
     const child = frames[d];
     child.depth = d;
     child.idx = 0;
@@ -918,30 +1071,38 @@ function searchStep(t: Tables, s: Solver, nodes: number): number {
     child.twist = twist;
     child.flip = flip;
     child.slice = slice;
-    child.cp = t.cp[f.cp * 18 + m];
-    child.frbr = t.frbr[f.frbr * 18 + m];
-    child.urul = t.urul[f.urul * 18 + m];
-    child.ubdf = t.ubdf[f.ubdf * 18 + m];
-    child.par = f.par ^ (m % 3 === 1 ? 0 : 1);
-    child.inG1 = h === 0;
-    if (child.inG1) attemptPhase2(t, child);
-    if (d < maxDepth) s.top = d;
+    child.inG1 = inG1;
+    if (child.inG1) phase2FromWalk(t, s, d, child.last);
+    s.top = d;
   }
   if (bestMoves !== s.best) s.best = bestMoves;
   return budget - Math.max(0, nodesLeft);
 }
 
-/** Phase 2 from a G1 node of the walk, at every depth its h2 allows under the best total in hand. */
-function attemptPhase2(t: Tables, f: Frame): void {
-  if (!f.inG1) return;
-  const depth = f.depth;
-  const ur = t.merge[f.urul * 336 + f.ubdf];
-  if (!(ur >= 0) || ur >= N_URTOF) return;
-  const sp = f.frbr % 24;
+/** Phase 2 from a G1 node at `depth` on the walk: its own phase-2 coordinates are replayed along PATH, and phase 2
+ *  is tried at every depth its h2 allows under the best total in hand. */
+function phase2FromWalk(t: Tables, s: Solver, depth: number, last: number): void {
+  const a = s.phase2Start;
+  let cp = a.cp;
+  let ur = a.urul;
+  let ub = a.ubdf;
+  let fr = a.frbr;
+  let par = a.par;
+  for (let i = 0; i < depth; i++) {
+    const m = PATH[i];
+    cp = t.cp[cp * 18 + m];
+    ur = t.urul[ur * 18 + m];
+    ub = t.ubdf[ub * 18 + m];
+    fr = t.frbr[fr * 18 + m];
+    if (m % 3 !== 1) par ^= 1;
+  }
+  const urtodf = t.merge[ur * 336 + ub];
+  if (!(urtodf >= 0) || urtodf >= N_URTOF) return;
+  const sp = fr % 24;
   const max2 = Math.min(bestLen - 1 - depth, MAX_D2);
-  const h2 = Math.max(t.prunCS[f.cp * 24 + sp], t.prunES[(ur * 24 + sp) * 2 + f.par]);
+  const h2 = Math.max(t.prunCS[cp * 24 + sp], t.prunES[(urtodf * 24 + sp) * 2 + par]);
   for (let d2 = h2; d2 <= max2; d2++) {
-    if (phase2(t, depth, 0, d2, f.cp, ur, sp, f.par, f.last)) return;
+    if (phase2(t, depth, 0, d2, cp, urtodf, sp, par, last)) return;
     if (nodesLeft <= 0) return;
   }
 }
@@ -949,21 +1110,23 @@ function attemptPhase2(t: Tables, f: Frame): void {
 // -------------------------------------------------------------------------------------------------------------
 // The program: read each instance's cube, solve it, write its solution.
 //
-// A cube gets a node allowance; a stage walks every phase-1 path up to a depth, and later stages walk deeper.  The
-// rounds inside a stage feed the cubes whose answers are longest first, so a budget that cannot cover the whole set
-// buys the most it can where the most is left to gain.  Everything is counted in nodes: no clock is read, so a run
-// is repeatable to the byte.
+// Each cube is searched in six families: the cube and its inverse, each under the three rotations that make a
+// different four-edge slice the phase-1 target.  Each family yields a different set of two-phase solutions of the
+// same cube in the same number of moves, so the shortest over the six is answered.  A stage walks every phase-1
+// path of each family up to a depth, and later stages walk deeper; the rounds inside a stage feed the cubes whose
+// answers are longest first, so a budget that cannot cover the whole set buys the most where the most is left to
+// gain.  Everything is counted in nodes: no clock is read, so a run is repeatable to the byte.
 
 const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
 /** Search nodes for the whole set: the one budget every cube shares. */
-const TOTAL_NODES = 320_000_000;
+const TOTAL_NODES = 800_000_000;
 /** A stage's phase-1 depth, and the most nodes one round of it gives one family. */
 const STAGES: [number, number][] = [
   [10, 1_500_000],
-  [12, 8_000_000],
-  [13, 12_000_000],
+  [11, 4_000_000],
+  [12, 6_000_000],
 ];
 /** The walk a cube without any answer gets, whatever has been spent. */
 const RESCUE_DEPTH = 14;
@@ -971,20 +1134,35 @@ const RESCUE_NODES = 120_000_000;
 
 interface Task {
   cube: number;
-  /** 0 for the cube, 1 for its inverse. */
+  /** 0..2: which slice axis; the low bit says the cube's inverse is searched. */
   family: number;
-  /** The best solution found for the cube or its inverse, in that cube's own moves. */
+  /** The best solution found for the searched cube, in that cube's own moves. */
   best: Int32Array | null;
+  /** The cube searched. */
   face: Cube;
+  /** How a move of the searched cube maps back to a move of the instance's cube. */
+  back: number[];
+  /** Whether the searched cube is the instance's inverse. */
+  inverse: boolean;
 }
 
-/** A task's answer as moves of the instance's cube: the inverse family's solution, read backwards and inverted. */
+function familyCube(cube: Cube, family: number): Cube {
+  return rotatedCube(family & 1 ? inverseCube(cube) : cube, family >> 1);
+}
+
+/** A task's answer as moves of the instance's cube: the inverse family's solution read backwards and inverted, and
+ *  every move mapped back through the rotation. */
 function answerOf(task: Task): Int32Array | null {
-  const p = task.best;
+  let p = task.best;
   if (p === null) return null;
-  if (task.family === 0) return p;
+  if (task.inverse) {
+    const rev = new Int32Array(p.length);
+    for (let i = 0; i < p.length; i++) rev[i] = INVERSE[p[p.length - 1 - i]];
+    p = rev;
+  }
+  const back = task.back;
   const out = new Int32Array(p.length);
-  for (let i = 0; i < p.length; i++) out[i] = INVERSE[p[p.length - 1 - i]];
+  for (let i = 0; i < p.length; i++) out[i] = back[p[i]];
   return out;
 }
 
@@ -1007,8 +1185,16 @@ function main(): void {
     const cube = cubeFromFacelets(text);
     solvable.push(cube !== null);
     if (cube === null) continue;
-    tasks.push({ cube: i, family: 0, best: null, face: cube });
-    tasks.push({ cube: i, family: 1, best: null, face: inverseCube(cube) });
+    for (let family = 0; family < FAMILIES; family++) {
+      tasks.push({
+        cube: i,
+        family,
+        best: null,
+        face: familyCube(cube, family),
+        back: ROT_MOVE_BACK[family >> 1],
+        inverse: (family & 1) === 1,
+      });
+    }
   }
   let spent = 0;
   for (const [depth, per] of STAGES) {
