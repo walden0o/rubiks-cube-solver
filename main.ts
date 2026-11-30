@@ -12,10 +12,12 @@
 // three rotations, two of which kept the same phase-1 target slice; these four are picked to spread over the three
 // slices the group offers and over both directions.  The shortest answer any family finds is the one written.
 //
-// The work is one shared node budget in two passes.  The first walks every family to phase-1 depth 12 and keeps the
-// best answer each finds; the second holds a share of the budget back and walks the cubes the first pass left long
-// one phase-1 move deeper, seeded with the answer their own best family reached, since a shorter solution whose
-// first phase is longer than 12 moves is out of the first pass's reach and inside the second's.
+// The work is one shared node budget in two passes.  The first walks every family to phase-1 depth 12 in rounds and
+// keeps the best answer each finds; its last round is trimmed to the families still in touch with their cube's best
+// answer (plus one hedge family per cube, since a walk far behind can still turn up a short answer late), which leaves
+// nodes for the second pass.  That one walks the cubes the first pass left long one phase-1 move deeper, seeded with
+// the answer their own best family reached, since a shorter solution whose first phase is longer than 12 moves is out
+// of the first pass's reach and inside the second's.
 //
 // Everything is deterministic: the search counts nodes, never the clock, and the budget is a node count fixed here,
 // so two runs on one set of cubes write identical files.
@@ -1190,25 +1192,31 @@ function phase2FromWalk(t: Tables, s: Solver, depth: number, last: number): void
 // eight different relabellings of the same cube are walked and the shortest answer any of them finds is written.  A
 // stage walks every phase-1 path of each family up to a depth; the rounds inside a stage feed the cubes whose
 // answers are longest first, so a budget that cannot cover the whole set buys the most where the most is left to
-// gain.  A deep pass then walks the cubes the first pass left long a move deeper.  Everything is counted in nodes: no
-// clock is read, so a run is repeatable to the byte.
+// gain.  A deep pass then walks the cubes the first pass left long a move deeper, and the nodes it does not spend the
+// first pass keeps.  Everything is counted in nodes: no clock is read, so a run is repeatable to the byte.
 
 const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
 /** Search nodes for the whole set: the one budget every cube shares. */
 const TOTAL_NODES = 950_000_000;
-/** A stage's phase-1 depth, and the most nodes one round of it gives one family.  One stage at depth 12 visits every
- *  phase-1 path of at most 12 moves, so it covers what shallower stages would find and deeper ones cannot; with eight
- *  families it is where most of the budget is best spent (shallower stages first cost the deepest walk too much). */
-const STAGES: [number, number][] = [[12, 6_000_000]];
+/** The first pass walks every family at phase-1 depth 12 in rounds of PASS1_STEP nodes: one stage at depth 12 visits
+ *  every phase-1 path of at most 12 moves, so it covers what shallower stages would find and deeper ones cannot.  Its
+ *  last round goes only to the families within PASS1_SLACK of their cube's best answer, and to each cube's one family
+ *  furthest behind as a hedge, since a walk that is far behind can still turn up a short answer late: the nodes the
+ *  rest would take buy more in the deep pass. */
+const PASS1_DEPTH = 12;
+const PASS1_STEP = 2_500_000;
+const PASS1_ROUNDS = 4;
+const PASS1_SLACK = 1;
 /** Nodes the first pass may not spend: they are held for the deep pass over the cubes it leaves long. */
 const DEEP_RESERVE = 150_000_000;
 /** The deep pass: one phase-1 walk a move deeper, seeded with the answer that family already has, and the most nodes
- *  one such walk gets.  A shorter solution whose first phase is longer than the first pass can walk is out of its
- *  reach and inside this one's, which is how a cube the first pass leaves at 19 or 20 moves comes down. */
+ *  one such walk gets in one round.  A shorter solution whose first phase is longer than the first pass can walk is
+ *  out of its reach and inside this one's, which is how a cube the first pass leaves at 19 or 20 moves comes down.
+ *  Rounds repeat over the cubes still long, so a reserve a round cannot spend goes to them again. */
 const DEEP_DEPTH = 13;
-const DEEP_PER = 30_000_000;
+const DEEP_PER = 50_000_000;
 /** The answer length at or above which a cube is walked deeper still. */
 const DEEP_MIN_ANSWER = 18;
 /** The walk a cube without any answer gets, whatever has been spent. */
@@ -1227,6 +1235,9 @@ interface Task {
   back: number[];
   /** Whether the searched cube is the instance's inverse. */
   inverse: boolean;
+  /** Nodes this family had spent when its answer last improved: the walk that found its answer soonest is the one
+   *  heading somewhere, so the deep pass walks it first. */
+  hitAt: number;
 }
 
 function familyCube(cube: Cube, family: number): Cube {
@@ -1276,73 +1287,106 @@ function main(): void {
         face: familyCube(cube, family),
         back: ROT_MOVE_BACK[family >> 1],
         inverse: (family & 1) === 1,
+        hitAt: 0,
       });
     }
   }
   let spent = 0;
-  for (const [depth, per] of STAGES) {
-    if (spent >= TOTAL_NODES) break;
-    const stage = tasks.map((task) => {
-      const solver = makeSolver(task.face, depth);
-      solver.best = task.best;
-      return { task, solver, done: false };
-    });
-    let left = Math.max(0, TOTAL_NODES - spent - DEEP_RESERVE);
-    while (left > 0) {
-      const pending = stage.filter((x) => !x.done);
-      if (pending.length === 0) break;
-      pending.sort(
-        (a, b) =>
-          answerLength(tasks, b.task.cube) - answerLength(tasks, a.task.cube) ||
-          a.task.cube - b.task.cube ||
-          a.task.family - b.task.family,
-      );
-      const each = Math.max(1, Math.min(Math.floor(left / pending.length), per));
-      let used = 0;
-      for (const x of pending) {
-        if (each > left - used) break;
-        const got = searchStep(t, x.solver, each);
-        used += got;
-        if (got < each) x.done = true;
+  const first = tasks.map((task) => {
+    const solver = makeSolver(task.face, PASS1_DEPTH);
+    solver.best = task.best;
+    return { task, solver, used: 0, done: false };
+  });
+  for (let round = 0; round < PASS1_ROUNDS; round++) {
+    const last = round + 1 === PASS1_ROUNDS;
+    // The last round goes to the families within PASS1_SLACK of their cube's best, and to each cube's one family
+    // furthest behind: a walk that is far behind can still turn up a short answer late, so one is kept as a hedge.
+    const behind = new Map<number, number>();
+    if (last) {
+      for (const x of first) {
+        const cur = behind.get(x.task.cube);
+        if (cur === undefined || x.task.best === null || x.task.best.length > cur) {
+          behind.set(x.task.cube, x.task.best === null ? 99 : x.task.best.length);
+        }
       }
-      if (used === 0) break;
-      spent += used;
-      left -= used;
     }
-    for (const x of stage) {
+    const pending = first.filter(
+      (x) =>
+        !x.done &&
+        (!last ||
+          (x.solver.best !== null &&
+            (x.solver.best.length <= answerLength(tasks, x.task.cube) + PASS1_SLACK ||
+              x.solver.best.length === behind.get(x.task.cube)))),
+    );
+    if (pending.length === 0) break;
+    pending.sort(
+      (a, b) =>
+        answerLength(tasks, b.task.cube) - answerLength(tasks, a.task.cube) ||
+        a.task.cube - b.task.cube ||
+        a.task.family - b.task.family,
+    );
+    for (let k = 0; k < pending.length; k++) {
+      const left = TOTAL_NODES - spent - DEEP_RESERVE;
+      if (left <= 0) break;
+      const each = Math.max(1, Math.min(Math.floor(left / (pending.length - k)), PASS1_STEP));
+      const x = pending[k];
+      const got = searchStep(t, x.solver, each);
+      spent += got;
+      x.used += got;
       if (x.solver.best !== null && (x.task.best === null || x.solver.best.length < x.task.best.length)) {
         x.task.best = x.solver.best;
+        x.task.hitAt = x.used;
       }
+      if (got < each) x.done = true;
     }
   }
-  // The deep pass: each cube the first pass left long is walked one phase-1 move deeper in the one family whose walk
-  // reached that cube's answer -- the relabelling that is getting somewhere, where the others have shown nothing at
-  // this budget -- longest answer first, so the reserve buys most where the most is left to gain.  Everything is
-  // counted in nodes, so the pass is repeatable to the byte.
-  const deep: Task[] = [];
-  for (let i = 0; i < ids.length; i++) {
-    const len = answerLength(tasks, i);
-    if (!solvable[i] || len < DEEP_MIN_ANSWER) continue;
-    for (const task of tasks) {
-      if (task.cube === i && task.best !== null && task.best.length === len) {
-        deep.push(task);
-        break;
+  // The deep pass: each cube the first pass left long is walked one phase-1 move deeper, seeded with the answer its
+  // own best family reached, in one relabelling: among the families that reached that answer, an inverse one (the
+  // cube searched backwards, which is where the shorter answers have come from), and of those the walk that found its
+  // answer soonest.  A shorter solution whose first phase is longer than 12 moves is out of the first pass's reach and
+  // inside this one's, which is how a cube left at 19 or 20 moves comes down.  Rounds repeat while the reserve lasts,
+  // longest answer first, so it buys most where the most is left to gain.  Everything is counted in nodes, so the
+  // pass is repeatable to the byte.
+  const deepSolvers = new Map<Task, Solver>();
+  for (;;) {
+    const deep: Task[] = [];
+    for (let i = 0; i < ids.length; i++) {
+      const len = answerLength(tasks, i);
+      if (!solvable[i] || len < DEEP_MIN_ANSWER) continue;
+      let pick: Task | null = null;
+      for (const task of tasks) {
+        if (task.cube !== i || task.best === null || task.best.length !== len) continue;
+        if (
+          pick === null ||
+          Number(task.inverse) > Number(pick.inverse) ||
+          (task.inverse === pick.inverse && task.hitAt < pick.hitAt)
+        ) {
+          pick = task;
+        }
+      }
+      if (pick !== null) deep.push(pick);
+    }
+    deep.sort((a, b) => answerLength(tasks, b.cube) - answerLength(tasks, a.cube) || a.cube - b.cube);
+    let usedDeep = 0;
+    for (let k = 0; k < deep.length; k++) {
+      const leftDeep = TOTAL_NODES - spent;
+      if (leftDeep <= 0) break;
+      const each = Math.min(DEEP_PER, leftDeep);
+      const task = deep[k];
+      let solver = deepSolvers.get(task) ?? null;
+      if (solver === null) {
+        solver = makeSolver(task.face, DEEP_DEPTH);
+        solver.best = task.best;
+        deepSolvers.set(task, solver);
+      }
+      const got = searchStep(t, solver, each);
+      spent += got;
+      usedDeep += got;
+      if (solver.best !== null && (task.best === null || solver.best.length < task.best.length)) {
+        task.best = solver.best;
       }
     }
-  }
-  deep.sort((a, b) => answerLength(tasks, b.cube) - answerLength(tasks, a.cube) || a.cube - b.cube);
-  for (let k = 0; k < deep.length; k++) {
-    const leftDeep = TOTAL_NODES - spent;
-    if (leftDeep <= 0) break;
-    const each = Math.min(DEEP_PER, leftDeep);
-    const task = deep[k];
-    const solver = makeSolver(task.face, DEEP_DEPTH);
-    solver.best = task.best;
-    const got = searchStep(t, solver, each);
-    spent += got;
-    if (solver.best !== null && (task.best === null || solver.best.length < task.best.length)) {
-      task.best = solver.best;
-    }
+    if (usedDeep === 0) break;
   }
   // A cube with no answer at all is walked deeper, whatever the budget has left.
   for (let i = 0; i < ids.length; i++) {
