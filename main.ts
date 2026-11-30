@@ -1238,8 +1238,10 @@ const DEEP_RESERVE = 340_000_000;
  *  cube the first pass leaves at 19 or 20 moves comes down. */
 const DEEP_DEPTH = 13;
 /** One family gets this many nodes first in the deep pass: enough for the relabellings whose search order turns up a
- *  short answer early, which is most of what the pass finds. */
+ *  short answer early, which is most of what the pass finds.  It is walked in steps, and a cube whose answer came
+ *  down stops, so the nodes a family that answers early does not need go to the complete walks below. */
 const DEEP_FAST = 45_000_000;
+const DEEP_FAST_STEP = 15_000_000;
 /** And one family may then be walked to the end of its depth-13 tree, for at most this many nodes. */
 const DEEP_COMPLETE = 150_000_000;
 /** The answer length at or above which a cube is walked deeper still. */
@@ -1373,8 +1375,9 @@ function main(): void {
   // The deep pass walks the cubes the first pass left long one phase-1 move deeper, where a shorter solution whose
   // first phase is longer than 12 moves sits, and it is the only pass that bounds its walks by twist and flip
   // together.  It has two parts.  First every such cube's most promising family -- the one whose walk found its answer
-  // soonest -- gets DEEP_FAST nodes, which is enough for the relabellings that turn up a short answer early.  Then,
-  // while the reserve lasts, families are walked to the *end* of their depth-13 tree: a complete walk is the one thing
+  // soonest -- is walked in steps of DEEP_FAST_STEP up to DEEP_FAST nodes, and a cube whose answer comes down stops
+  // there, so the nodes a family that answers early does not need are left for the second part.  That part walks
+  // families to the *end* of their depth-13 tree, for as long as the reserve lasts: a complete walk is the one thing
   // that does not depend on where a depth-first order happens to look, so a relabelling whose quick walk looked poor
   // can still be the one holding the short answer.  Families are taken worst-first (the answer the first pass gave
   // them, then the latest improvement, then the family's own order) because the best-looking ones have already had
@@ -1400,21 +1403,37 @@ function main(): void {
     return out.sort((a, b) => answerLength(tasks, b) - answerLength(tasks, a) || a - b);
   };
   strongPrune = true;
-  const cubes = deepCubes();
-  for (const i of cubes) {
-    const left = TOTAL_NODES - spent;
-    if (left <= 0) break;
-    let pick: Task | null = null;
-    for (const task of tasks) {
-      if (task.cube !== i || task.best === null) continue;
-      if (task.best.length !== answerLength(tasks, i)) continue;
-      if (pick === null || task.hitAt < pick.hitAt || (task.hitAt === pick.hitAt && task.family < pick.family)) {
-        pick = task;
+  const quickStart = ids.map((_, i) => answerLength(tasks, i));
+  const quickTask = new Map<number, Task>();
+  const quickSpent = new Map<number, number>();
+  for (let round = 0; round < Math.ceil(DEEP_FAST / DEEP_FAST_STEP); round++) {
+    let used = 0;
+    for (const i of deepCubes()) {
+      if (answerLength(tasks, i) < quickStart[i]) continue;
+      const sofar = quickSpent.get(i) ?? 0;
+      if (sofar >= DEEP_FAST) continue;
+      const left = TOTAL_NODES - spent;
+      if (left <= 0) break;
+      let task = quickTask.get(i) ?? null;
+      if (task === null) {
+        for (const cand of tasks) {
+          if (cand.cube !== i || cand.best === null) continue;
+          if (cand.best.length !== answerLength(tasks, i)) continue;
+          if (task === null || cand.hitAt < task.hitAt || (cand.hitAt === task.hitAt && cand.family < task.family)) {
+            task = cand;
+          }
+        }
+        if (task === null) continue;
+        quickTask.set(i, task);
+        tried.add(task);
       }
+      const give = Math.min(DEEP_FAST_STEP, DEEP_FAST - sofar, left);
+      const got = walkDeep(task, give);
+      spent += got;
+      used += got;
+      quickSpent.set(i, sofar + got);
     }
-    if (pick === null) continue;
-    tried.add(pick);
-    spent += walkDeep(pick, Math.min(DEEP_FAST, left));
+    if (used === 0) break;
   }
   for (let round = 0; round < 8; round++) {
     let used = 0;
